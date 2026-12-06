@@ -9,11 +9,23 @@
    成功的同一临界区内结束停写窗口、取消定时器、恢复写入，记录真实停写时长。
 3. 若停写上限到期时版本仍未固定（截止定时器先拿到屏障），定时器强制恢复
    写入并把组标记为 version_not_pinned_by_deadline —— 该组不可试读。
-4. 固定之后两个卷任务并行：按各自配置 sleep 模拟快照耗时；fail=true 则
-   该卷失败；成功则整卷复制到 staging 中间副本（ByteMeter 统计峰值），
-   再 rename 提升为 snapshots/<gid>/<vol>。
-5. 两卷都成功后，用发布台账里的索引/瓦片哈希校验组副本；任一失败或校验
-   不过，组 failed 且不可试读；更早的 completed 组不受影响，照常试读。
+4. 固定之后索引卷与瓦片卷并行任务，但引入“瓦片提前写入额度闸门”：
+   - 索引卷按各自配置 sleep 模拟慢快照，复制到 staging 后立即做
+     **索引摘要核对**（副本 index.json 的版本 + SHA256 + 清单条目与
+     发布台账中固定版本记录一致）；通过后打开 CopyBudget 闸门。
+   - 瓦片卷准备好后，若每组 `tiles_prefetch_bytes > 0`，可在索引确认前
+     逐文件提前复制：每个文件开始前校验“已实际写入字节（含临时文件）
+     + 本文件 <= 额度”，额度够一个文件就先写、不够则等待；额度填 0 时
+     瓦片在闸门打开前一个字节都不写。
+   - 闸门打开后瓦片从 staging 已有进度继续复制剩余文件（原子落盘、
+     同名同大小跳过）。
+5. 索引复制注入失败 / 复制异常 / 摘要核对失败：budget.abort() 让瓦片在
+   文件边界停止，组判失败并由编排层 `discard_group_copies` 清掉该组
+   staging 与 snapshots 下两卷副本；瓦片被中止记录为 tiles_copy_stopped。
+6. 两卷复制都成功后统一 promote 为 snapshots/<gid>/<vol>，再跑原
+   `storage.verify_group` 全量校验（索引哈希 + 每张瓦片 size/sha256）；
+   任一失败或校验不过，组 failed 且不可试读；更早的 completed 组不受影响，
+   照常试读。
 
 版本数据采用“不可变版本目录 + 原子 current 指针”，所以停写在版本固定点
 结束后，后台卷拷贝即使与新发布并发，也只会读到完整的不可变旧版本树；
@@ -23,6 +35,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -31,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config, storage
+from .prefetch import BudgetAbort, CopyBudget
 
 
 # --------------------------------------------------------------------------- #
@@ -87,6 +101,21 @@ def _clamp(value: Any, default: float, lo: float, hi: float) -> float:
     return min(hi, max(lo, v))
 
 
+def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        v = int(float(value))
+    except (TypeError, ValueError):
+        return default
+    return min(hi, max(lo, v))
+
+
+# 瓦片提前写入字节上限的允许范围（演练卷很小，上限给到 64MiB 足够）
+PREFETCH_CAP_MAX = 64 * 1024 * 1024
+DEFAULT_PREFETCH_CAP = _clamp_int(
+    os.environ.get("MAP_TILES_PREFETCH_DEFAULT", "16384"), 16384, 0, PREFETCH_CAP_MAX
+)
+
+
 # --------------------------------------------------------------------------- #
 # 停写会话
 # --------------------------------------------------------------------------- #
@@ -137,12 +166,15 @@ class DrillEngine:
         self.publishes: list[dict] = []
         self.groups: dict[str, dict] = {}
         self.group_order: list[str] = []
-        self.publish_seq = 0
         self.group_seq = 0
+        self.publish_seq = 0
         self.settings: dict[str, float] = {
             "stop_limit_s": config.DEFAULT_STOP_LIMIT_S,
             "pin_delay_s": 0.2,
+            "tiles_prefetch_bytes": float(DEFAULT_PREFETCH_CAP),
         }
+        # 每组的瓦片额度/索引闸门协调器（仅进程内，重启后随组失败重建语义）
+        self.coords: dict[str, CopyBudget] = {}
         self.stats: dict[str, int] = {
             "publishes_total": 0,
             "groups_total": 0,
@@ -239,6 +271,15 @@ class DrillEngine:
                 self.settings["pin_delay_s"] = _clamp(
                     patch["pin_delay_s"], self.settings["pin_delay_s"], 0.0, 10.0
                 )
+            if "tiles_prefetch_bytes" in patch:
+                self.settings["tiles_prefetch_bytes"] = float(
+                    _clamp_int(
+                        patch["tiles_prefetch_bytes"],
+                        int(self.settings.get("tiles_prefetch_bytes", DEFAULT_PREFETCH_CAP)),
+                        0,
+                        PREFETCH_CAP_MAX,
+                    )
+                )
             self._persist_locked()
             return dict(self.settings)
 
@@ -305,6 +346,19 @@ class DrillEngine:
         stop_limit = _clamp(params.get("stop_limit_s"), self.settings["stop_limit_s"], 0.2, 60.0)
         pin_delay = _clamp(params.get("pin_delay_s"), self.settings["pin_delay_s"], 0.0, 10.0)
 
+        # 每组的瓦片提前写入字节上限：缺省走服务端默认；显式 0 = 等索引
+        # 摘要核对通过后再写瓦片。
+        if params.get("tiles_prefetch_bytes", params.get("prefetch_bytes")) is None:
+            prefetch_cap = _clamp_int(
+                self.settings.get("tiles_prefetch_bytes", DEFAULT_PREFETCH_CAP),
+                DEFAULT_PREFETCH_CAP, 0, PREFETCH_CAP_MAX,
+            )
+        else:
+            prefetch_cap = _clamp_int(
+                params.get("tiles_prefetch_bytes", params.get("prefetch_bytes")),
+                DEFAULT_PREFETCH_CAP, 0, PREFETCH_CAP_MAX,
+            )
+
         vol_params: dict[str, dict] = {}
         raw_vols = params.get("volumes") or {}
         for vol in self.VOLUMES:
@@ -312,6 +366,8 @@ class DrillEngine:
             vol_params[vol] = {
                 "duration_s": _clamp(raw.get("duration_s"), 1.0, 0.0, 30.0),
                 "fail": bool(raw.get("fail", False)),
+                # 索引专用：复制后故意篡改副本，触发“摘要核对失败”分支
+                "verify_fail": bool(raw.get("verify_fail", False)),
             }
 
         with self.state_lock:
@@ -330,12 +386,15 @@ class DrillEngine:
                 "id": gid,
                 "seq": self.group_seq,
                 "created_at": now,
+                "started_unix": time.time(),
+                "duration_ms": None,
                 "status": "running",
                 "target_version": target,
                 "pinned_version": None,
                 "pinned_at": None,
                 "stop_limit_s": stop_limit,
                 "pin_delay_s": pin_delay,
+                "tiles_prefetch_bytes": prefetch_cap,
                 "params": vol_params,
                 "stop": {
                     "started_at": None,
@@ -348,6 +407,16 @@ class DrillEngine:
                     "rejected_writes": 0,
                 },
                 "volumes": {vol: None for vol in self.VOLUMES},
+                "prefetch": {
+                    "cap_bytes": prefetch_cap,
+                    "gate_open": False,
+                    "aborted": False,
+                    "phase": "waiting_pin",
+                    "early_bytes": 0,
+                    "early_files": 0,
+                    "total_bytes": 0,
+                    "total_files": 0,
+                },
                 "events": [],
                 "error_code": None,
                 "error": None,
@@ -370,10 +439,15 @@ class DrillEngine:
                 g,
                 f"发起双卷快照；快照发起时最后完成发布为 {target}，记为固定目标",
             )
+            cap_desc = (
+                "0（瓦片等待索引摘要核对通过后再写）"
+                if prefetch_cap == 0
+                else f"{prefetch_cap:,} 字节（索引确认前瓦片最多提前写这么多，临时文件计入）"
+            )
             self._gev_locked(
                 g,
                 f"进入停写窗口：上限 {stop_limit:.2f}s，到点强制恢复；"
-                f"版本固定模拟耗时 {pin_delay:.2f}s",
+                f"版本固定模拟耗时 {pin_delay:.2f}s；瓦片提前写入额度 {cap_desc}",
                 "warn",
             )
             session.timer.start()
@@ -428,6 +502,8 @@ class DrillEngine:
     def _run_group(self, gid: str) -> None:
         g = self.groups[gid]
         target = g["target_version"]
+        budget = CopyBudget(int(g.get("tiles_prefetch_bytes", 0)))
+        self.coords[gid] = budget
         try:
             # 阶段 1：固定所需版本（演练用模拟耗时，可被截止定时器抢先）
             time.sleep(g["pin_delay_s"])
@@ -455,95 +531,166 @@ class DrillEngine:
                 )
                 self._persist_locked()
 
-            # 阶段 2：两个卷并行快照（各自耗时 / 成败注入）
-            threads = [
-                threading.Thread(
-                    target=self._run_volume, args=(gid, vol), name=f"{gid}-{vol}", daemon=True
-                )
-                for vol in self.VOLUMES
-            ]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+            pin_rec = next((p for p in self.publishes if p["version"] == target), None)
 
-            self._finalize_group(gid)
+            # 阶段 2：索引（慢卷 + 摘要闸门）与瓦片（额度内提前复制 + 续拷）
+            # 并行；瓦片线程先启动，使其“卷准备好”后尽早拿到第一个文件。
+            t_tiles = threading.Thread(
+                target=self._run_tiles_volume, args=(gid, budget),
+                name=f"{gid}-tiles", daemon=True,
+            )
+            t_index = threading.Thread(
+                target=self._run_index_volume, args=(gid, budget, pin_rec),
+                name=f"{gid}-index", daemon=True,
+            )
+            t_tiles.start()
+            t_index.start()
+            t_tiles.join()
+            t_index.join()
+
+            self._finalize_group(gid, budget)
         except Exception as exc:  # 编排兜底：任何意外都让组失败而不是悬挂
+            budget.abort()
             with self.state_lock:
                 self._fail_group(gid, "orchestrator_error", f"编排异常：{exc!r}")
+        finally:
+            self._record_group_duration(gid)
 
-    def _run_volume(self, gid: str, vol: str) -> None:
+    def _record_group_duration(self, gid: str) -> None:
+        """终端组记录整组耗时（发起请求建组 -> 编排落到终态）。"""
+        with self.state_lock:
+            g = self.groups.get(gid)
+            if g is None:
+                return
+            if g.get("duration_ms") is None and g.get("started_unix"):
+                g["duration_ms"] = round((time.time() - g["started_unix"]) * 1000, 1)
+            coord = self.coords.get(gid)
+            if coord is not None and g["status"] in ("completed", "failed"):
+                g["prefetch"].update(coord.snapshot())
+            self._persist_locked()
+
+    def _pin_record(self, target: str) -> dict | None:
+        with self.state_lock:
+            return next((p for p in self.publishes if p["version"] == target), None)
+
+    def _run_index_volume(self, gid: str, budget: CopyBudget, pin_rec: dict | None) -> None:
+        """索引卷任务：模拟慢快照 -> 复制到 staging -> 摘要与台账核对 -> 开闸/中止。"""
         g = self.groups[gid]
-        cfg = g["params"][vol]
-        cn = self.VOLUME_CN[vol]
+        cfg = g["params"]["index"]
+        cn = self.VOLUME_CN["index"]
+        target = g["pinned_version"] or g["target_version"]
         t0 = time.monotonic()
         with self.state_lock:
             self._gev_locked(
                 g,
-                f"{cn}快照任务开始：模拟快照耗时 {cfg['duration_s']:.2f}s，"
-                f"失败注入={'是' if cfg['fail'] else '否'}",
+                f"{cn}快照任务开始：模拟快照耗时 {cfg['duration_s']:.2f}s（慢卷），"
+                f"失败注入={'是' if cfg['fail'] else '否'}，"
+                f"摘要核对失败注入={'是' if cfg.get('verify_fail') else '否'}",
             )
             self._persist_locked()
 
-        time.sleep(cfg["duration_s"])
+        if not budget.sleep_abortable(cfg["duration_s"]):
+            return  # 理论上索引任务不会被外部中止；保留 cooperative 语义
 
         if cfg["fail"]:
             result = {
                 "ok": False,
-                "volume": vol,
+                "volume": "index",
                 "volume_cn": cn,
                 "duration_ms": round((time.monotonic() - t0) * 1000, 1),
                 "injected": True,
                 "error_code": "injected_snapshot_failure",
-                "error": f"按演练配置注入{cn}快照失败",
+                "error": f"按演练配置注入{cn}快照失败（复制阶段）",
                 "bytes": 0,
                 "files": 0,
             }
             with self.state_lock:
-                g["volumes"][vol] = result
-                self._gev_locked(g, f"{cn}快照失败（配置注入）：{result['error']}", "error")
+                g["volumes"]["index"] = result
+                self._gev_locked(g, f"{cn}复制失败（配置注入）：{result['error']}", "error")
                 self._persist_locked()
+            budget.abort("index injected failure")
             return
 
-        staging_vol = config.STAGING_ROOT / gid / vol
-        prefix = f"staging/{gid}/{vol}"
-        src_root = config.TILES_ROOT if vol == "tiles" else config.INDEX_ROOT
+        staging_vol = config.STAGING_ROOT / gid / "index"
+        prefix = f"staging/{gid}/index"
         try:
             copied_bytes, file_count = storage.copy_volume_to_staging(
-                src_root, staging_vol, self.meter, prefix
+                config.INDEX_ROOT, staging_vol, self.meter, prefix
             )
-            copy_ms = round((time.monotonic() - t0) * 1000, 1)
-            final_vol = config.SNAPSHOT_ROOT / gid / vol
-            storage.promote_staging(staging_vol, final_vol)
-            self.meter.remove_prefix(prefix)  # 已 rename 为正式快照，中间副本计量释放
+
+            # 故障注入：把刚复制的索引副本改坏（追加字节使摘要失配），
+            # 真实场景对应“索引副本损坏/与固定版本记录不一致”。
+            injected_verify_fail = bool(cfg.get("verify_fail"))
+            if injected_verify_fail:
+                bad_index = staging_vol / "versions" / target / "index.json"
+                if bad_index.is_file():
+                    with open(bad_index, "ab") as fh:
+                        fh.write(b"\n")
+
+            record = pin_rec or self._pin_record(target) or {}
+            summary = storage.verify_index_summary(staging_vol, target, record)
+
+            if not summary["ok"]:
+                result = {
+                    "ok": False,
+                    "volume": "index",
+                    "volume_cn": cn,
+                    "duration_ms": round((time.monotonic() - t0) * 1000, 1),
+                    "snapshot_delay_s": cfg["duration_s"],
+                    "injected": injected_verify_fail,
+                    "error_code": "index_summary_verification_failed",
+                    "error": f"{cn}副本摘要与固定版本 {target} 的台账记录核对失败："
+                             + "；".join(summary["problems"][:4]),
+                    "bytes": copied_bytes,
+                    "files": file_count,
+                    "summary": summary,
+                }
+                with self.state_lock:
+                    g["volumes"]["index"] = result
+                    self._gev_locked(
+                        g,
+                        f"{cn}摘要核对失败：{'；'.join(summary['problems'][:4])}",
+                        "error",
+                    )
+                    self._persist_locked()
+                budget.abort("index summary verification failed")
+                return
+
+            # 摘要核对通过：开放瓦片后续复制
+            budget.open_gate()
+            check_ms = round((time.monotonic() - t0) * 1000, 1)
             result = {
                 "ok": True,
-                "volume": vol,
+                "volume": "index",
                 "volume_cn": cn,
-                "duration_ms": copy_ms,
+                "duration_ms": check_ms,
                 "snapshot_delay_s": cfg["duration_s"],
                 "bytes": copied_bytes,
                 "files": file_count,
-                "path": str(final_vol),
+                "path": str(staging_vol),
                 "injected": False,
+                "summary_checked": True,
+                "index_sha256": summary["index_sha256"],
                 "error": None,
             }
             with self.state_lock:
-                g["volumes"][vol] = result
+                g["volumes"]["index"] = result
                 g["bytes"]["copied_total"] += copied_bytes
                 self.stats["intermediate_bytes_copied"] += copied_bytes
                 self._gev_locked(
                     g,
-                    f"{cn}快照完成：中间副本复制 {file_count} 个文件 / "
-                    f"{copied_bytes:,} 字节，已提升为组快照",
+                    f"{cn}复制完成并通过摘要核对（版本 {target}，"
+                    f"index SHA256 前 12 位 {str(summary['index_sha256'])[:12]}，"
+                    f"{file_count} 个文件 / {copied_bytes:,} 字节，耗时 {check_ms:.0f}ms）；"
+                    "已开放闸门，瓦片从已有进度继续复制",
                     "ok",
                 )
                 self._persist_locked()
         except Exception as exc:
-            storage.discard_staging(gid, vol, self.meter)
+            storage.discard_staging(gid, "index", self.meter)
             result = {
                 "ok": False,
-                "volume": vol,
+                "volume": "index",
                 "volume_cn": cn,
                 "duration_ms": round((time.monotonic() - t0) * 1000, 1),
                 "injected": cfg["fail"],
@@ -553,32 +700,227 @@ class DrillEngine:
                 "files": 0,
             }
             with self.state_lock:
-                g["volumes"][vol] = result
-                self._gev_locked(g, f"{cn}快照复制异常：{exc!r}", "error")
+                g["volumes"]["index"] = result
+                self._gev_locked(g, f"{cn}复制异常：{exc!r}", "error")
+                self._persist_locked()
+            budget.abort("index copy error")
+
+    def _run_tiles_volume(self, gid: str, budget: CopyBudget) -> None:
+        """瓦片卷任务：准备延迟后按额度闸门逐文件提前复制，索引确认后续拷。"""
+        g = self.groups[gid]
+        cfg = g["params"]["tiles"]
+        cn = self.VOLUME_CN["tiles"]
+        cap = int(g.get("tiles_prefetch_bytes", 0))
+        t0 = time.monotonic()
+        with self.state_lock:
+            self._gev_locked(
+                g,
+                f"{cn}快照任务开始：卷准备模拟耗时 {cfg['duration_s']:.2f}s；"
+                f"提前写入额度上限 {cap:,} 字节（0=等索引摘要核对通过）；"
+                f"失败注入={'是' if cfg['fail'] else '否'}",
+            )
+            self._persist_locked()
+
+        if not budget.sleep_abortable(cfg["duration_s"]):
+            self._store_tiles_cancelled(gid, budget, t0, "索引失败，瓦片卷准备阶段即被停止")
+            return
+
+        if cfg["fail"]:
+            # 瓦片自身的注入失败（与索引闸门无关的原有故障注入）
+            result = {
+                "ok": False,
+                "volume": "tiles",
+                "volume_cn": cn,
+                "duration_ms": round((time.monotonic() - t0) * 1000, 1),
+                "injected": True,
+                "error_code": "injected_snapshot_failure",
+                "error": f"按演练配置注入{cn}快照失败",
+                "bytes": 0,
+                "files": 0,
+                "prefetch_bytes": budget.snapshot()["early_bytes"],
+            }
+            budget.abort("tiles injected failure")
+            with self.state_lock:
+                g["volumes"]["tiles"] = result
+                self._gev_locked(g, f"{cn}复制失败（配置注入）：{result['error']}", "error")
+                self._persist_locked()
+            return
+
+        staging_vol = config.STAGING_ROOT / gid / "tiles"
+        prefix = f"staging/{gid}/tiles"
+        try:
+            copied_bytes, file_count = storage.copy_volume_budgeted(
+                config.TILES_ROOT, staging_vol, self.meter, prefix, budget
+            )
+            budget.mark_copy_done()
+            pre = budget.snapshot()
+            copy_ms = round((time.monotonic() - t0) * 1000, 1)
+            result = {
+                "ok": True,
+                "volume": "tiles",
+                "volume_cn": cn,
+                "duration_ms": copy_ms,
+                "snapshot_delay_s": cfg["duration_s"],
+                "bytes": copied_bytes,
+                "files": file_count,
+                "path": str(staging_vol),
+                "injected": False,
+                "prefetch_bytes": pre["early_bytes"],
+                "prefetch_files": pre["early_files"],
+                "error": None,
+            }
+            with self.state_lock:
+                g["volumes"]["tiles"] = result
+                g["bytes"]["copied_total"] += copied_bytes
+                self.stats["intermediate_bytes_copied"] += copied_bytes
+                g["prefetch"].update({
+                    "cap_bytes": cap,
+                    "gate_open": pre["gate_open"],
+                    "aborted": False,
+                    "phase": pre["phase"],
+                    "early_bytes": pre["early_bytes"],
+                    "early_files": pre["early_files"],
+                    "total_bytes": pre["total_bytes"],
+                    "total_files": pre["total_files"],
+                })
+                if cap > 0 and pre["early_bytes"] > 0:
+                    self._gev_locked(
+                        g,
+                        f"{cn}复制完成：共 {file_count} 个文件 / {copied_bytes:,} 字节；"
+                        f"索引确认前提前写入 {pre['early_bytes']:,} 字节 / "
+                        f"{pre['early_files']} 个文件（上限 {cap:,} 字节，含临时文件），"
+                        f"总耗时 {copy_ms:.0f}ms",
+                        "ok",
+                    )
+                else:
+                    self._gev_locked(
+                        g,
+                        f"{cn}复制完成：{file_count} 个文件 / {copied_bytes:,} 字节，"
+                        f"总耗时 {copy_ms:.0f}ms（额度为 0，全部在索引摘要核对后复制）",
+                        "ok",
+                    )
+                self._persist_locked()
+        except BudgetAbort:
+            self._store_tiles_cancelled(
+                gid, budget, t0,
+                "索引卷复制或摘要核对失败，瓦片提前复制已停止",
+            )
+        except Exception as exc:
+            storage.discard_staging(gid, "tiles", self.meter)
+            pre = budget.snapshot()
+            result = {
+                "ok": False,
+                "volume": "tiles",
+                "volume_cn": cn,
+                "duration_ms": round((time.monotonic() - t0) * 1000, 1),
+                "injected": cfg["fail"],
+                "error_code": "copy_error",
+                "error": repr(exc),
+                "bytes": 0,
+                "files": pre["total_files"],
+                "prefetch_bytes": pre["early_bytes"],
+            }
+            with self.state_lock:
+                g["volumes"]["tiles"] = result
+                g["prefetch"].update(pre)
+                self._gev_locked(g, f"{cn}复制异常：{exc!r}", "error")
                 self._persist_locked()
 
-    def _finalize_group(self, gid: str) -> None:
+    def _store_tiles_cancelled(
+        self, gid: str, budget: CopyBudget, t0: float, reason: str
+    ) -> None:
+        pre = budget.snapshot()
+        result = {
+            "ok": False,
+            "volume": "tiles",
+            "volume_cn": self.VOLUME_CN["tiles"],
+            "duration_ms": round((time.monotonic() - t0) * 1000, 1),
+            "injected": False,
+            "error_code": "tiles_copy_stopped",
+            "error": f"{reason}；已写提前字节 {pre['early_bytes']:,}，本组两卷副本将被清理",
+            "bytes": 0,
+            "files": pre["total_files"],
+            "cancelled": True,
+            "prefetch_bytes": pre["early_bytes"],
+            "prefetch_files": pre["early_files"],
+        }
         with self.state_lock:
             g = self.groups[gid]
+            g["volumes"]["tiles"] = result
+            g["prefetch"].update(pre)
+            self._gev_locked(
+                g,
+                f"瓦片复制已停止：{reason}；停止前提前写入 {pre['early_bytes']:,} 字节"
+                f"（{pre['early_files']} 个文件，临时文件已计入额度）",
+                "error",
+            )
+            self._persist_locked()
+
+    def _finalize_group(self, gid: str, budget: CopyBudget | None = None) -> None:
+        with self.state_lock:
+            g = self.groups[gid]
+            if budget is not None:
+                g["prefetch"].update(budget.snapshot())
             vols = g["volumes"]
-            failed_vols = [v for v in self.VOLUMES if not (vols.get(v) or {}).get("ok")]
-            if failed_vols:
-                names = "、".join(self.VOLUME_CN[v] for v in failed_vols)
+            idx_res = vols.get("index")
+            tiles_res = vols.get("tiles")
+
+            # ---- 索引卷失败（注入复制失败 / 复制异常 / 摘要核对失败）：
+            #      根因归索引，停止瓦片（budget.abort 已发），清掉两卷副本 ----
+            if not (idx_res or {}).get("ok"):
+                raw_code = (idx_res or {}).get("error_code") or "volume_snapshot_failed"
+                if raw_code in ("injected_snapshot_failure", "copy_error"):
+                    group_code = "volume_snapshot_failed"
+                else:
+                    group_code = raw_code  # index_summary_verification_failed
+                root_reason = (idx_res or {}).get("error") or "索引卷快照失败"
                 g["status"] = "failed"
-                g["error_code"] = "volume_snapshot_failed"
-                g["error"] = f"{'、'.join(failed_vols)} 快照失败（{names}），该组不可试读"
+                g["error_code"] = group_code
+                g["error"] = (
+                    f"{root_reason}；已停止本组瓦片复制，"
+                    "并清理该组索引卷与瓦片卷的全部副本"
+                )
                 g["readable"] = False
                 self.stats["groups_failed"] += 1
                 self._gev_locked(g, g["error"], "error")
                 self._persist_locked()
+                storage.discard_group_copies(gid, self.meter)
+                self._log(f"组 {gid} 因索引卷失败终止，两卷组副本已清理", "error")
+                return
+
+            # ---- 索引通过但瓦片失败（含被中止 / 复制异常 / 注入失败） ----
+            if not (tiles_res or {}).get("ok"):
+                g["status"] = "failed"
+                g["error_code"] = "volume_snapshot_failed"
+                g["error"] = (
+                    f"瓦片卷快照未成功（{(tiles_res or {}).get('error_code') or 'unknown'}："
+                    f"{(tiles_res or {}).get('error') or '未知错误'}）；该组不可试读，"
+                    "已清理本组两卷副本"
+                )
+                g["readable"] = False
+                self.stats["groups_failed"] += 1
+                self._gev_locked(g, g["error"], "error")
+                self._persist_locked()
+                storage.discard_group_copies(gid, self.meter)
                 return
 
             target = g["pinned_version"]
             pin_rec = next((p for p in self.publishes if p["version"] == target), None)
             if pin_rec is None:
                 self._fail_group(gid, "pin_record_missing", f"台账中找不到固定版本 {target}")
+                storage.discard_group_copies(gid, self.meter)
                 return
 
+            # 两卷复制都完成：把 staging 中间副本同文件系统 rename 提升为
+            # snapshots/<gid>/<vol> 正式组副本，释放中间副本计量前缀。
+            for vol in self.VOLUMES:
+                staging_vol = config.STAGING_ROOT / gid / vol
+                final_vol = config.SNAPSHOT_ROOT / gid / vol
+                if staging_vol.exists():
+                    storage.promote_staging(staging_vol, final_vol)
+                self.meter.remove_prefix(f"staging/{gid}/{vol}")
+
+            # 原校验：组副本索引摘要 SHA + 全部瓦片 size/sha256 与台账逐一核对
             verification = storage.verify_group(
                 gid, target, pin_rec["tiles"], pin_rec.get("index_sha256")
             )
@@ -589,7 +931,7 @@ class DrillEngine:
             if not verification["ok"]:
                 g["status"] = "failed"
                 g["error_code"] = "consistency_verification_failed"
-                g["error"] = "组副本校验失败：索引/瓦片未同时对应固定版本或哈希不一致"
+                g["error"] = "组副本原校验失败：索引/瓦片未同时对应固定版本或哈希不一致"
                 g["readable"] = False
                 self.stats["groups_failed"] += 1
                 self._gev_locked(g, f"{g['error']}；差异：{verification['mismatches'][:5]}", "error")
@@ -599,15 +941,22 @@ class DrillEngine:
             g["status"] = "completed"
             g["readable"] = True
             self.stats["groups_completed"] += 1
+            pre = g.get("prefetch") or {}
+            pre_desc = (
+                f"，索引确认前提前写入 {pre.get('early_bytes', 0):,} 字节"
+                f"（上限 {pre.get('cap_bytes', 0):,}）"
+                if pre.get("early_bytes", 0)
+                else "（未使用提前写入额度）"
+            )
             self._gev_locked(
                 g,
-                f"快照组完成且校验通过：索引与 {verification['tiles_ok']} 张瓦片均对应 "
-                f"{target}，可选中试读",
+                f"快照组完成且两卷原校验通过：索引与 {verification['tiles_ok']} 张瓦片均对应 "
+                f"{target}，可选中试读{pre_desc}",
                 "ok",
             )
             self._log(
-                f"快照组 {gid} 完成（固定 {target}）；中间副本峰值 "
-                f"{self.meter.peak:,} 字节",
+                f"快照组 {gid} 完成（固定 {target}）；整组耗时 "
+                f"{(g.get('duration_ms') or 0):.0f}ms；中间副本峰值 {self.meter.peak:,} 字节",
                 "ok",
             )
             self._persist_locked()
@@ -644,6 +993,17 @@ class DrillEngine:
                 (time.monotonic() - s.started_mono) * 1000, 1
             )
             out["stop"]["rejected_writes"] = s.rejected_writes
+        if g.get("status") == "running" and g.get("started_unix"):
+            out["duration_ms_live"] = round((time.time() - g["started_unix"]) * 1000, 1)
+        coord = self.coords.get(g["id"])
+        if coord is not None:
+            out["prefetch_live"] = coord.snapshot()
+        # 顶层便捷别名：当前/终态“索引确认前实际提前写入字节数”
+        pf = out.get("prefetch_live") or out.get("prefetch") or {}
+        out["prefetch_bytes"] = int(pf.get("early_bytes", 0) or 0)
+        out["prefetch_cap_bytes"] = int(
+            g.get("tiles_prefetch_bytes", pf.get("cap_bytes", 0)) or 0
+        )
         return out
 
     def state(self) -> dict:
@@ -727,8 +1087,11 @@ class DrillEngine:
             "group_id": gid,
             "pinned_version": target,
             "created_at": g["created_at"],
+            "duration_ms": g.get("duration_ms"),
             "stop": g["stop"],
             "bytes": g["bytes"],
+            "prefetch": g.get("prefetch") or {},
+            "tiles_prefetch_bytes": g.get("tiles_prefetch_bytes", 0),
             "verification": g["verification"],
             "index": index_manifest,
             "tiles": tiles,

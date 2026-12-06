@@ -41,10 +41,12 @@ class Client:
         self.base = base.rstrip("/")
 
     def get(self, path: str, **kw):
-        return requests.get(self.base + path, timeout=30, **kw)
+        kw.setdefault("timeout", 30)
+        return requests.get(self.base + path, **kw)
 
     def post(self, path: str, body: dict | None = None, **kw):
-        return requests.post(self.base + path, json=body or {}, timeout=60, **kw)
+        kw.setdefault("timeout", 60)
+        return requests.post(self.base + path, json=body or {}, **kw)
 
     def state(self) -> dict:
         return self.get("/api/state").json()
@@ -297,9 +299,10 @@ def run(base_url: str | None) -> int:
               ra.status_code == 200 and ra.json()["trial_read"]["pinned_version"] == v3)
 
         # ------------------------------------------------------------------ #
-        print("\n== 4. 单卷失败：索引卷注入失败，瓦片卷成功 ==")
+        print("\n== 4. 单卷失败：索引卷注入失败，瓦片提前复制被联动停止并清理 ==")
         r = c.post("/api/groups", {
             "stop_limit_s": 5, "pin_delay_s": 0.15,
+            "tiles_prefetch_bytes": 16384,
             "volumes": {
                 "tiles": {"duration_s": 0.6, "fail": False},
                 "index": {"duration_s": 0.6, "fail": True},
@@ -315,8 +318,22 @@ def run(base_url: str | None) -> int:
               g_c_rec["volumes"]["index"] is not None
               and g_c_rec["volumes"]["index"]["ok"] is False
               and g_c_rec["volumes"]["index"].get("injected") is True)
-        check("瓦片卷结果成功",
-              g_c_rec["volumes"]["tiles"] is not None and g_c_rec["volumes"]["tiles"]["ok"] is True)
+        check("索引失败后瓦片卷被联动中止(tiles_copy_stopped)",
+              g_c_rec["volumes"]["tiles"] is not None
+              and g_c_rec["volumes"]["tiles"]["ok"] is False
+              and g_c_rec["volumes"]["tiles"].get("error_code") == "tiles_copy_stopped"
+              and g_c_rec["volumes"]["tiles"].get("cancelled") is True,
+              json.dumps(g_c_rec["volumes"]["tiles"], ensure_ascii=False)[:220])
+        check("G_C 提前写入字节记录在本组额度内且闸门已中止",
+              (g_c_rec.get("prefetch") or {}).get("aborted") is True
+              and 0 <= (g_c_rec.get("prefetch") or {}).get("early_bytes", 0)
+              <= g_c_rec.get("tiles_prefetch_bytes", 0),
+              json.dumps(g_c_rec.get("prefetch"), ensure_ascii=False))
+        if tmpdir is not None:
+            state_dir = Path(tmpdir) / "data" / "state"
+            check("G_C 磁盘上 staging/snapshots 两卷副本均已清理",
+                  not (state_dir / "staging" / g_c).exists()
+                  and not (state_dir / "snapshots" / g_c).exists())
         rc = c.get(f"/api/groups/{g_c}/trial-read")
         check("G_C 试读返回 409", rc.status_code == 409, f"status={rc.status_code}")
         ro2 = c.get(f"/api/groups/{g_old}/trial-read")
@@ -327,9 +344,9 @@ def run(base_url: str | None) -> int:
         st = c.state()
         peak = st["stats"]["peak_intermediate_bytes"]
         check("中间副本峰值字节 > 0（真实目录拷贝计量）", peak > 0, f"peak={peak:,}")
-        check("G_C 成功卷拷贝字节已计入组记录",
-              (g_c_rec["bytes"]["copied_total"] or 0) > 0,
-              f"copied={g_c_rec['bytes']['copied_total']}")
+        check("G_C 失败组不产生已提升的组副本字节",
+              (g_c_rec["bytes"]["snapshot_total"] or 0) == 0,
+              f"snapshot_total={g_c_rec['bytes']['snapshot_total']}")
         check("当前中间副本已释放（提升/清理后为 0）",
               st["stats"]["current_intermediate_bytes"] == 0,
               f"current={st['stats']['current_intermediate_bytes']}")
@@ -349,6 +366,103 @@ def run(base_url: str | None) -> int:
         ids = [g["id"] for g in c.get("/api/groups").json()["groups"]]
         check("四个快照组均在列表中", {g_old, g_a, g_b, g_c} <= set(ids), f"ids={ids}")
 
+        # ------------------------------------------------------------------ #
+        print("\n== 6. 瓦片提前写入闸门：慢索引 + 字节上限 / 填 0 / 摘要核对失败 ==")
+        # 6a. 索引慢 1.6s，瓦片额度 4096：闸门前先拷一部分且不超限
+        t0 = time.monotonic()
+        r = c.post("/api/groups", {
+            "stop_limit_s": 8, "pin_delay_s": 0.1,
+            "tiles_prefetch_bytes": 4096,
+            "volumes": {
+                "tiles": {"duration_s": 0.15, "fail": False},
+                "index": {"duration_s": 1.6, "fail": False},
+            },
+        })
+        check("提前写入场景组 G_D 已创建并回显额度",
+              r.status_code == 201 and r.json()["group"]["tiles_prefetch_bytes"] == 4096,
+              r.text[:200])
+        g_d = r.json()["group"]["id"]
+        pf_samples: list[dict] = []
+        g_d_rec = None
+        while time.monotonic() - t0 < 20:
+            g_d_rec = c.group(g_d)
+            pl = g_d_rec.get("prefetch_live")
+            if pl:
+                pf_samples.append(pl)
+            if g_d_rec["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.04)
+        TIMINGS["prefetch_cap_group_s"] = round(time.monotonic() - t0, 2)
+        pre_gate = [s for s in pf_samples if not s.get("gate_open")]
+        check("G_D 最终 completed", g_d_rec["status"] == "completed", g_d_rec.get("error", ""))
+        check("G_D 闸门前提前字节始终 <= 4096",
+              all(s.get("early_bytes", 0) <= 4096 for s in pre_gate),
+              f"max={max((s.get('early_bytes', 0) for s in pre_gate), default=0)}")
+        check("G_D 索引确认前已有提前写入并进入等待相位",
+              any(s.get("early_bytes", 0) > 0 and s.get("phase") == "waiting_index"
+                  for s in pre_gate),
+              json.dumps(pf_samples[:12], ensure_ascii=False)[:300])
+        first_gate = next((i for i, s in enumerate(pf_samples) if s.get("gate_open")), None)
+        check("G_D 闸门在慢索引窗口后打开（采样序列后半段）",
+              first_gate is not None and first_gate >= max(1, len(pre_gate) // 2),
+              f"samples={len(pf_samples)} first_gate_idx={first_gate}")
+        pf_d = g_d_rec.get("prefetch") or {}
+        check("G_D 提前字节落在 (0,4096] 且续拷完整(511 个瓦片卷文件)",
+              0 < pf_d.get("early_bytes", 0) <= 4096 and pf_d.get("total_files") == 511,
+              json.dumps(pf_d, ensure_ascii=False))
+        tr_d = c.get(f"/api/groups/{g_d}/trial-read")
+        check("G_D 试读 200 且锁定最新 V6、原校验通过",
+              tr_d.status_code == 200
+              and tr_d.json()["trial_read"]["pinned_version"] == v6
+              and tr_d.json()["trial_read"]["verification"]["ok"] is True,
+              tr_d.text[:200])
+
+        # 6b. 额度填 0：闸门前一字节不写
+        r = c.post("/api/groups", {
+            "stop_limit_s": 8, "pin_delay_s": 0.1,
+            "tiles_prefetch_bytes": 0,
+            "volumes": {
+                "tiles": {"duration_s": 0.15, "fail": False},
+                "index": {"duration_s": 1.0, "fail": False},
+            },
+        })
+        g_e = r.json()["group"]["id"]
+        g_e_rec = c.wait_terminal(g_e, timeout=15)
+        check("G_E(cap=0) completed 且提前字节为 0",
+              g_e_rec["status"] == "completed"
+              and (g_e_rec.get("prefetch") or {}).get("early_bytes") == 0,
+              json.dumps(g_e_rec.get("prefetch"), ensure_ascii=False))
+        check("G_E(cap=0) 试读通过",
+              c.get(f"/api/groups/{g_e}/trial-read").status_code == 200)
+
+        # 6c. 索引摘要核对失败注入：组失败码正确、瓦片联动停止、试读 409
+        r = c.post("/api/groups", {
+            "stop_limit_s": 8, "pin_delay_s": 0.1,
+            "tiles_prefetch_bytes": 4096,
+            "volumes": {
+                "tiles": {"duration_s": 0.1, "fail": False},
+                "index": {"duration_s": 0.4, "fail": False, "verify_fail": True},
+            },
+        })
+        g_f = r.json()["group"]["id"]
+        g_f_rec = c.wait_terminal(g_f, timeout=12)
+        check("G_F 摘要核对失败 -> index_summary_verification_failed",
+              g_f_rec["status"] == "failed"
+              and g_f_rec["error_code"] == "index_summary_verification_failed",
+              g_f_rec.get("error_code"))
+        check("G_F 瓦片联动中止且预写字节在额度内",
+              (g_f_rec["volumes"]["tiles"] or {}).get("error_code") == "tiles_copy_stopped"
+              and (g_f_rec.get("prefetch") or {}).get("aborted") is True
+              and (g_f_rec.get("prefetch") or {}).get("early_bytes", 0) <= 4096,
+              json.dumps(g_f_rec.get("prefetch"), ensure_ascii=False))
+        check("G_F 试读 409",
+              c.get(f"/api/groups/{g_f}/trial-read").status_code == 409)
+        check("新场景后旧组 G_OLD 仍可试读",
+              c.get(f"/api/groups/{g_old}/trial-read").status_code == 200)
+        ids = [g["id"] for g in c.get("/api/groups").json()["groups"]]
+        check("七个快照组均在列表中",
+              {g_old, g_a, g_b, g_c, g_d, g_e, g_f} <= set(ids), f"ids={ids}")
+
         # 汇总实测数据
         report = {
             "base_url": c.base,
@@ -367,7 +481,15 @@ def run(base_url: str | None) -> int:
                       "stop_ms": g_b_rec["stop"]["duration_ms"]},
                 g_c: {"status": g_c_rec["status"], "code": g_c_rec["error_code"],
                       "index_ok": g_c_rec["volumes"]["index"]["ok"],
-                      "tiles_ok": g_c_rec["volumes"]["tiles"]["ok"]},
+                      "tiles_code": (g_c_rec["volumes"]["tiles"] or {}).get("error_code"),
+                      "prefetch": g_c_rec.get("prefetch")},
+                g_d: {"status": g_d_rec["status"], "cap": 4096,
+                      "duration_ms": g_d_rec.get("duration_ms"),
+                      "prefetch": g_d_rec.get("prefetch")},
+                g_e: {"status": g_e_rec["status"], "cap": 0,
+                      "prefetch": g_e_rec.get("prefetch")},
+                g_f: {"status": g_f_rec["status"], "code": g_f_rec["error_code"],
+                      "prefetch": g_f_rec.get("prefetch")},
             },
             "peak_intermediate_bytes": peak,
             "checks": CHECKS,

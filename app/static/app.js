@@ -113,7 +113,14 @@ function renderPublishes(d) {
 function volCell(v) {
   if (!v) return '<span class="vol-wait">等待中…</span>';
   if (v.ok) return `<span class="vol-ok">✓ ${fmtMs(v.duration_ms)} · ${fmtBytes(v.bytes)}</span>`;
-  return `<span class="vol-fail">✗ ${esc(v.error_code || "失败")}</span>`;
+  const codeLabel = {
+    injected_snapshot_failure: "注入失败",
+    index_summary_verification_failed: "摘要核对失败",
+    tiles_copy_stopped: "已停止",
+    copy_error: "复制异常",
+    group_not_readable: "不可读",
+  }[v.error_code] || (v.error_code || "失败");
+  return `<span class="vol-fail" title="${esc(v.error || v.error_code || "")}">✗ ${esc(codeLabel)}</span>`;
 }
 function stopCell(g) {
   const s = g.stop || {};
@@ -121,6 +128,48 @@ function stopCell(g) {
   if (ms == null) return '<span class="muted">—</span>';
   const cap = s.capped ? ' <span class="status-pill st-failed">到点</span>' : "";
   return `<span class="mono">${fmtMs(ms)}</span>${cap}`;
+}
+function durationCell(g) {
+  const ms = g.duration_ms != null ? g.duration_ms : g.duration_ms_live;
+  if (ms == null) return '<span class="muted">—</span>';
+  const live = g.status === "running" ? ' <span class="live-dot" title="计时中"></span>' : "";
+  return `<span class="mono">${fmtMs(ms)}</span>${live}`;
+}
+const PHASE_LABEL = {
+  starting: "准备中",
+  waiting_pin: "等待版本固定",
+  prefetching: "提前复制中",
+  waiting_index: "等索引核对",
+  resuming: "核对后续拷",
+  done: "瓦片已完成",
+  aborted: "已中止",
+};
+function prefetchCell(g) {
+  const p = g.prefetch_live || g.prefetch || {};
+  const cap = Number(g.tiles_prefetch_bytes != null ? g.tiles_prefetch_bytes : (p.cap_bytes || 0)) || 0;
+  const bytes = Number(p.early_bytes || 0);
+  const files = Number(p.early_files || 0);
+  const phase = PHASE_LABEL[p.phase] || (g.status === "running" ? "进行中" : "—");
+  if (cap === 0) {
+    return `<div class="prefetch-cell" title="额度填 0：索引摘要核对通过前不写瓦片">
+      <div class="prefetch-line"><b class="mono muted">0 B</b><span class="muted">/ 0 B</span></div>
+      <div class="mini-bar"><i class="bar-zero"></i></div>
+      <div class="prefetch-phase">${esc(phase)} · 等索引校验</div>
+    </div>`;
+  }
+  const pct = Math.max(0, Math.min(100, cap > 0 ? (bytes / cap) * 100 : 0));
+  const barCls = p.aborted ? "bar-abort" : (p.gate_open ? "bar-open" : "bar-early");
+  return `<div class="prefetch-cell" title="索引摘要核对通过前瓦片实际写入字节（含临时文件）；上限 ${cap.toLocaleString()} 字节">
+    <div class="prefetch-line"><b class="mono ${p.aborted ? "vol-fail" : ""}">${fmtBytes(bytes)}</b><span class="muted">/ ${fmtBytes(cap)}</span></div>
+    <div class="mini-bar"><i class="${barCls}" style="width:${pct.toFixed(1)}%"></i></div>
+    <div class="prefetch-phase ${p.aborted ? "vol-fail" : ""}">${esc(phase)}${files ? ` · ${files} 文件` : ""}</div>
+  </div>`;
+}
+function statusCell(g) {
+  const pill = statusPill(g);
+  const reason = g.status === "failed" && g.error
+    ? `<div class="row-err" title="${esc(g.error)}">${esc(g.error)}</div>` : "";
+  return pill + reason;
 }
 function statusPill(g) {
   if (g.status === "completed") return '<span class="status-pill st-completed">● 已完成</span>';
@@ -132,7 +181,7 @@ function renderGroups(d) {
   const rows = $("group-rows");
   const groups = d.groups;
   if (!groups.length) {
-    rows.innerHTML = '<tr><td colspan="8" class="muted">还没有快照组</td></tr>';
+    rows.innerHTML = '<tr><td colspan="9" class="muted">还没有快照组</td></tr>';
   } else {
     rows.innerHTML = groups.map((g) => {
       const canRead = g.status === "completed" && g.readable;
@@ -141,19 +190,20 @@ function renderGroups(d) {
         <tr>
           <td class="mono"><a href="#" data-expand="${esc(g.id)}" style="color:var(--info);text-decoration:none"><b>${esc(g.id)}</b></a><br>
               <span class="muted" style="font-size:11px">${esc(shortTime(g.created_at))}</span></td>
-          <td>${statusPill(g)}</td>
+          <td>${statusCell(g)}</td>
           <td class="mono">${g.pinned_version ? `<b>${esc(g.pinned_version)}</b>` : `<span class="muted">目标 ${esc(g.target_version || "—")}</span>`}</td>
           <td>${stopCell(g)}</td>
+          <td>${durationCell(g)}</td>
           <td>${volCell(g.volumes.tiles)}</td>
           <td>${volCell(g.volumes.index)}</td>
-          <td class="mono">${fmtBytes(g.bytes ? g.bytes.copied_total : 0)}</td>
+          <td>${prefetchCell(g)}</td>
           <td style="white-space:nowrap">
             <button class="btn btn-secondary btn-sm" data-read="${esc(g.id)}" ${canRead ? "" : "disabled"}>试读</button>
             <button class="btn btn-ghost btn-sm" data-expand="${esc(g.id)}">日志</button>
           </td>
         </tr>`;
       const detail = detailOpen ? `
-        <tr class="detail-row"><td colspan="8" style="background:rgba(11,15,26,.6)">
+        <tr class="detail-row"><td colspan="9" style="background:rgba(11,15,26,.6)">
           <div class="group-detail">${renderGroupDetail(g)}</div>
         </td></tr>` : "";
       return row + detail;
@@ -262,6 +312,8 @@ async function trialRead(gid) {
         <span class="status-pill st-completed">${esc(tr.group_id)} 可试读</span>
         <span class="stat-pill">固定版本 <b class="mono">${esc(tr.pinned_version)}</b></span>
         <span class="stat-pill">停写时长 ${fmtMs(tr.stop.duration_ms)}${tr.stop.capped ? "（到点）" : ""}</span>
+        <span class="stat-pill">整组耗时 <b class="mono">${fmtMs(tr.duration_ms)}</b></span>
+        <span class="stat-pill">瓦片提前写入 ${fmtBytes((tr.prefetch || {}).early_bytes || 0)} / 上限 ${fmtBytes(tr.tiles_prefetch_bytes || 0)}</span>
         <span class="stat-pill">组副本 ${fmtBytes(tr.bytes.snapshot_total)}</span>
       </div>
       <div class="reason-box reason-ok">✅ 本次试读的索引与全部瓦片均只来自快照组 <b>${esc(tr.group_id)}</b> 的副本，且同属快照发起时最后一次完成的发布 <b>${esc(tr.pinned_version)}</b>。</div>
@@ -315,19 +367,26 @@ $("btn-publish").addEventListener("click", async () => {
 
 $("btn-snapshot").addEventListener("click", async () => {
   const btn = $("btn-snapshot");
+  const capInput = Number($("tiles-prefetch-bytes").value);
+  const cap = Number.isFinite(capInput) && capInput > 0 ? Math.floor(capInput) : 0;
   const payload = {
     stop_limit_s: Number($("stop-limit").value) || 8,
     pin_delay_s: Number($("pin-delay").value) || 0,
+    tiles_prefetch_bytes: cap,
     volumes: {
       tiles: { duration_s: Number($("tiles-duration").value) || 0, fail: $("tiles-fail").checked },
-      index: { duration_s: Number($("index-duration").value) || 0, fail: $("index-fail").checked },
+      index: {
+        duration_s: Number($("index-duration").value) || 0,
+        fail: $("index-fail").checked,
+        verify_fail: $("index-verify-fail").checked,
+      },
     },
   };
   btn.disabled = true;
   try {
     const { group } = await api("/api/groups", { method: "POST", body: JSON.stringify(payload) });
     state.selectedGid = group.id;
-    toast(`快照组 ${group.id} 已发起：固定目标 ${group.target_version}，停写上限 ${payload.stop_limit_s}s`, "ok");
+    toast(`快照组 ${group.id} 已发起：固定目标 ${group.target_version}，提前写入上限 ${cap.toLocaleString()} 字节`, "ok");
     await poll();
   } catch (e) {
     toast(`发起快照失败：${e.message}`, "err", 6000);
@@ -376,5 +435,11 @@ let settingsTimer = null;
   });
 });
 
-poll();
-setInterval(poll, 1000);
+// 自适应轮询：有运行中组时 250ms 高频刷新提前写入字节/整组计时，空闲 1s
+let pollTimer = null;
+async function pollLoop() {
+  await poll();
+  const running = !!(state.data && state.data.groups.some((g) => g.status === "running"));
+  pollTimer = setTimeout(pollLoop, running ? 250 : 1000);
+}
+pollLoop();

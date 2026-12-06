@@ -5,4 +5,5 @@ venv/
 data/
 *.log
 selftest-report.json
+prefetch-report.json
 .DS_Store

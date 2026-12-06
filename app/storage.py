@@ -24,7 +24,7 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from . import config
 
@@ -287,6 +287,84 @@ def copy_volume_to_staging(
     return total_bytes, file_count
 
 
+def copy_volume_budgeted(
+    src_root: Path,
+    staging_vol: Path,
+    meter: ByteMeter,
+    meter_prefix: str,
+    budget: "CopyBudget",  # noqa: F821 - app.prefetch.CopyBudget（鸭子类型）
+) -> tuple[int, int]:
+    """带提前写入额度闸门的逐文件卷复制（瓦片卷专用）。
+
+    与 :func:`copy_volume_to_staging` 同样“临时文件 + 原子 replace”，
+    但每个文件开始前调用 ``budget.before_file(size)``：
+
+    * 索引确认前，仅当提前阶段已写字节（含临时文件）+ 本文件 <= 额度
+      才放行；否则阻塞到索引闸门打开或整组中止；
+    * 复制过程中每个 chunk 的实际写入字节回计 budget（临时文件计入）；
+    * 索引确认后放行剩余文件，staging 中已完整落盘的文件按同名同大小
+      跳过，实现“从已有进度继续复制”。
+
+    budget 判定中止时抛 :class:`~app.prefetch.BudgetAbort`。
+    """
+    from .prefetch import BudgetAbort
+
+    staging_vol.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    file_count = 0
+    for src_path in sorted(src_root.rglob("*")):
+        if src_path.is_dir():
+            staging_vol.joinpath(src_path.relative_to(src_root)).mkdir(
+                parents=True, exist_ok=True
+            )
+            continue
+        rel = src_path.relative_to(src_root)
+        dst_path = staging_vol / rel
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        size = src_path.stat().st_size
+
+        # 续拷：闸门等待期间不会重复执行本函数，但保留幂等跳过，
+        # 使“已有进度”在任何重入下都不被重写。
+        if dst_path.is_file() and dst_path.stat().st_size == size:
+            meter.add(f"{meter_prefix}/{rel.as_posix()}", size)
+            budget.note_written(size, early=False)
+            budget.note_file_committed(size, early=False)
+            total_bytes += size
+            file_count += 1
+            continue
+
+        admission = budget.before_file(size)
+        if not admission.go:
+            raise BudgetAbort(f"瓦片复制在文件 {rel.as_posix()} 前被中止")
+
+        tmp_dst = dst_path.with_name(f".copy-{threading.get_ident()}-{time.time_ns()}")
+        written = 0
+        try:
+            with open(src_path, "rb") as fin, open(tmp_dst, "wb") as fout:
+                while True:
+                    chunk = fin.read(1024 * 256)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    written += len(chunk)
+                    # 临时文件实际写入字节即时计入额度口径
+                    budget.note_written(len(chunk), early=admission.early)
+                fout.flush()
+                os.fsync(fout.fileno())
+            os.replace(tmp_dst, dst_path)
+        except BaseException:
+            try:
+                tmp_dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        meter.add(f"{meter_prefix}/{rel.as_posix()}", size)
+        budget.note_file_committed(size, early=admission.early)
+        total_bytes += size
+        file_count += 1
+    return total_bytes, file_count
+
+
 def promote_staging(staging_vol: Path, final_vol: Path) -> None:
     """同一 STATE_DIR 文件系统内 rename 提升，原子可见。"""
     final_vol.parent.mkdir(parents=True, exist_ok=True)
@@ -299,6 +377,18 @@ def discard_staging(group_id: str, volume: str, meter: ByteMeter) -> None:
     staging_vol = config.STAGING_ROOT / group_id / volume
     shutil.rmtree(staging_vol, ignore_errors=True)
     meter.remove_prefix(f"staging/{group_id}/{volume}")
+
+
+def discard_group_copies(group_id: str, meter: ByteMeter | None = None) -> None:
+    """删除某个快照组在 staging 与正式 snapshots 下的两卷全部副本。
+
+    索引复制/校验失败后按编排要求调用：瓦片复制已被 CopyBudget 中止，
+    这里清掉该组 ``staging/<gid>/`` 与 ``snapshots/<gid>/``。
+    """
+    shutil.rmtree(config.STAGING_ROOT / group_id, ignore_errors=True)
+    shutil.rmtree(config.SNAPSHOT_ROOT / group_id, ignore_errors=True)
+    if meter is not None:
+        meter.remove_prefix(f"staging/{group_id}/")
 
 
 def cleanup_all_staging() -> None:
@@ -365,6 +455,86 @@ def verify_group(
         and result["tiles_checked"] == result["tiles_total"]
         and result["tiles_ok"] == result["tiles_total"]
         and not result["mismatches"]
+    )
+    return result
+
+
+def verify_index_summary(
+    staging_index_vol: Path,
+    pinned_version: str,
+    pin_record: dict,
+) -> dict:
+    """索引闸门核对：刚复制到 staging 的索引摘要 vs 台账中固定版本记录。
+
+    这是“索引副本的摘要与固定版本的记录核对通过”的里程碑检查，发生在
+    瓦片额度闸门开放之前；比 :func:`verify_group` 的全量瓦片哈希校验轻，
+    但索引本身的版本、整份 index.json 的 SHA256 与清单条目数/字节数都要
+    与发布台账一致。
+    """
+    import json
+
+    result: dict[str, Any] = {
+        "ok": False,
+        "pinned_version": pinned_version,
+        "index_present": False,
+        "version_match": False,
+        "sha_match": False,
+        "tile_count_match": False,
+        "tiles_bytes_match": False,
+        "index_sha256": None,
+        "expected_index_sha256": pin_record.get("index_sha256"),
+        "problems": [],
+    }
+    index_file = staging_index_vol / "versions" / pinned_version / "index.json"
+    if not index_file.is_file():
+        result["problems"].append("index.json missing in index staging copy")
+        return result
+
+    result["index_present"] = True
+    data = index_file.read_bytes()
+    result["index_sha256"] = sha256_bytes(data)
+    try:
+        manifest = json.loads(data.decode("utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        result["problems"].append(f"index.json unreadable: {exc!r}")
+        return result
+
+    result["version_match"] = manifest.get("version") == pinned_version
+    if not result["version_match"]:
+        result["problems"].append(
+            f"index version {manifest.get('version')} != pinned {pinned_version}"
+        )
+
+    expected_sha = pin_record.get("index_sha256")
+    result["sha_match"] = (not expected_sha) or result["index_sha256"] == expected_sha
+    if not result["sha_match"]:
+        result["problems"].append(
+            f"index sha256 {str(result['index_sha256'])[:12]} != ledger "
+            f"{str(expected_sha)[:12]}"
+        )
+
+    expected_count = len(pin_record.get("tiles") or [])
+    result["tile_count_match"] = manifest.get("tile_count") == expected_count
+    if not result["tile_count_match"]:
+        result["problems"].append(
+            f"tile_count {manifest.get('tile_count')} != ledger {expected_count}"
+        )
+
+    expected_tiles_bytes = pin_record.get("tiles_bytes")
+    if expected_tiles_bytes is not None:
+        result["tiles_bytes_match"] = manifest.get("tiles_bytes") == expected_tiles_bytes
+        if not result["tiles_bytes_match"]:
+            result["problems"].append(
+                f"tiles_bytes {manifest.get('tiles_bytes')} != ledger {expected_tiles_bytes}"
+            )
+    else:
+        result["tiles_bytes_match"] = True
+
+    result["ok"] = (
+        result["version_match"]
+        and result["sha_match"]
+        and result["tile_count_match"]
+        and result["tiles_bytes_match"]
     )
     return result
 

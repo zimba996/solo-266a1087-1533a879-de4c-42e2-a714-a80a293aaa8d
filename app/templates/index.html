@@ -87,25 +87,34 @@
           <span>版本固定模拟耗时（秒，高级故障注入）</span>
           <input id="pin-delay" type="number" min="0" max="10" step="0.1" value="0.2">
         </label>
+        <label class="field field-wide">
+          <span>瓦片提前写入字节上限（字节/组；填 <b>0</b> = 等索引摘要核对通过后再写瓦片）</span>
+          <input id="tiles-prefetch-bytes" type="number" min="0" max="67108864" step="512" value="16384">
+        </label>
       </div>
 
       <table class="table config-table">
-        <thead><tr><th>卷</th><th>快照耗时（秒）</th><th>注入失败</th></tr></thead>
+        <thead><tr><th>卷</th><th>快照耗时（秒）</th><th>故障注入</th></tr></thead>
         <tbody>
           <tr>
             <td>🧱 瓦片卷</td>
             <td><input id="tiles-duration" type="number" min="0" max="30" step="0.5" value="1.0"></td>
-            <td><label class="switch"><input id="tiles-fail" type="checkbox"><span>失败</span></label></td>
+            <td><label class="switch"><input id="tiles-fail" type="checkbox"><span>快照失败</span></label></td>
           </tr>
           <tr>
             <td>📑 索引卷</td>
             <td><input id="index-duration" type="number" min="0" max="30" step="0.5" value="1.0"></td>
-            <td><label class="switch"><input id="index-fail" type="checkbox"><span>失败</span></label></td>
+            <td>
+              <div class="switch-stack">
+                <label class="switch"><input id="index-fail" type="checkbox"><span>复制失败</span></label>
+                <label class="switch"><input id="index-verify-fail" type="checkbox"><span>摘要核对失败</span></label>
+              </div>
+            </td>
           </tr>
         </tbody>
       </table>
       <button id="btn-snapshot" class="btn btn-primary btn-block">发起双卷快照</button>
-      <p class="hint" id="snapshot-rule-hint">规则：固定版本超过停写上限、或任一卷快照失败 → 该组不可试读；已完成的旧组不受影响。</p>
+      <p class="hint" id="snapshot-rule-hint">规则：索引卷慢时，瓦片卷可在“索引副本摘要 ↔ 固定版本台账记录”核对通过前，按本组字节上限先拷一部分（临时文件计入）；额度填 0 则完全等待。索引复制/核对失败会停止本组瓦片复制并清空两卷副本；两卷都通过原校验后才开放试读。固定超时或任一卷失败 → 该组不可试读，已完成旧组不受影响。</p>
     </article>
   </section>
 
@@ -123,11 +132,11 @@
       <table class="table group-table">
         <thead>
           <tr>
-            <th>组</th><th>状态</th><th>固定版本</th><th>停写时长</th>
-            <th>瓦片卷</th><th>索引卷</th><th>中间副本</th><th>操作</th>
+            <th>组</th><th>状态 / 失败原因</th><th>固定版本</th><th>停写时长</th>
+            <th>整组耗时</th><th>瓦片卷</th><th>索引卷</th><th>提前写入</th><th>操作</th>
           </tr>
         </thead>
-        <tbody id="group-rows"><tr><td colspan="8" class="muted">还没有快照组</td></tr></tbody>
+        <tbody id="group-rows"><tr><td colspan="9" class="muted">还没有快照组</td></tr></tbody>
       </table>
     </div>
   </article>

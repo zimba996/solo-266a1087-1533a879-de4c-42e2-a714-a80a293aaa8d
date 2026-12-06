@@ -7,3 +7,4 @@ data
 *.pyc
 *.log
 selftest-report.json
+prefetch-report.json

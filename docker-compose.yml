@@ -18,6 +18,8 @@ services:
       INDEX_ROOT: /data/pvc-index
       STATE_DIR: /data/state
       MAP_STOP_LIMIT_DEFAULT: "8"
+      # 每组“瓦片提前写入字节上限”的服务端缺省值；页面可为每组单独覆盖，填 0 表示等索引核对
+      MAP_TILES_PREFETCH_DEFAULT: "16384"
     volumes:
       - tiles-pvc:/data/pvc-tiles
       - index-pvc:/data/pvc-index
