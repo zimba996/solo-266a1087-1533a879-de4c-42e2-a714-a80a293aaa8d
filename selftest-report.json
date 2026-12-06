@@ -1,0 +1,322 @@
+{
+  "base_url": "http://127.0.0.1:8123",
+  "generated_at": "2026-12-06T03:53:47",
+  "checks_total": 54,
+  "checks_passed": 54,
+  "timings_s": {
+    "wait_terminal_G0001_s": 0.93,
+    "gold_group_total_s": 0.94,
+    "wait_terminal_G0002_s": 2.47,
+    "interleave_group_total_s": 4.02,
+    "deadline_client_observed_s": 1.01,
+    "wait_terminal_G0003_s": 1.24,
+    "expiry_group_total_s": 2.57,
+    "wait_terminal_G0004_s": 1.85
+  },
+  "versions": {
+    "v1": "v0001",
+    "v2": "v0002",
+    "v3": "v0003",
+    "v4": "v0004",
+    "v5": "v0005",
+    "v6": "v0006"
+  },
+  "groups": {
+    "G0001": {
+      "status": "completed",
+      "pinned": "v0002",
+      "stop_ms": 102.5,
+      "readable": true
+    },
+    "G0002": {
+      "status": "completed",
+      "pinned": "v0003",
+      "stop_ms": 1203.2,
+      "rejected": 1
+    },
+    "G0003": {
+      "status": "failed",
+      "code": "version_not_pinned_by_deadline",
+      "stop_ms": 1000.3
+    },
+    "G0004": {
+      "status": "failed",
+      "code": "volume_snapshot_failed",
+      "index_ok": false,
+      "tiles_ok": true
+    }
+  },
+  "peak_intermediate_bytes": 156094,
+  "checks": [
+    {
+      "name": "首次发布 201",
+      "ok": true,
+      "detail": "status=201 body={\"ok\":true,\"publish\":{\"index_bytes\":15887,\"index_sha256\":\"832e471b0c3a1ecc98826b722781c404e6d2e191384401a98a80db7d59529dd0\",\"published_at\":\"2026-12-06T03:53:36+00:00\",\"seq\":1,\"tile_count\":85,\"tiles\":["
+    },
+    {
+      "name": "第二次发布版本递增",
+      "ok": true,
+      "detail": "v0001 -> v0002"
+    },
+    {
+      "name": "在线瓦片卷 current 指向最新",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "在线索引卷 current 指向最新",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "创建旧快照组 201",
+      "ok": true,
+      "detail": "{\"group\":{\"bytes\":{\"copied_total\":0,\"snapshot_total\":0},\"created_at\":\"2026-12-06T03:53:37+00:00\",\"error\":null,\"error_code\":null,\"events\":[{\"level\":\"info\",\"msg\":\"发起双卷快照；快照发起时最后完成发布为 v0002，记为固定目标\",\"t\":\""
+    },
+    {
+      "name": "旧组最终 completed",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "旧组 readable=True",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "旧组两卷均成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "旧组试读 200",
+      "ok": true,
+      "detail": "{\"ok\":true,\"trial_read\":{\"bytes\":{\"copied_total\":84825,\"snapshot_total\":84825},\"created_at\":\"2026-12-06T03:53:37+00:00\",\"group_id\":\"G0001\",\"index\":{\"map_name\":\"GSB 演练地图\",\"max_zoom\":3,\"published_at\":\"2"
+    },
+    {
+      "name": "旧组固定版本=发起时最后完成发布",
+      "ok": true,
+      "detail": "pinned=v0002 target=v0002"
+    },
+    {
+      "name": "旧组校验全部通过",
+      "ok": true,
+      "detail": "{\"index_present\": true, \"index_sha256\": \"27a80cb7e8d2189e254c5de43c47f2436710344860ebe538ec27582fb0da3205\", \"index_sha_match\": true, \"index_version_match\": true, \"manifest_tile_count\": 85, \"mismatches\": [], \"ok\": true, \"pinned_version\": \"v0002\", \"tiles_checked\": 85, \"tiles_ok\": 85, \"tiles_total\": 85}"
+    },
+    {
+      "name": "旧组瓦片字节与台账 SHA256 一致",
+      "ok": true,
+      "detail": "0/0/0.png f53e15545f6a vs f53e15545f6a"
+    },
+    {
+      "name": "旧组索引路由返回组副本 index.json",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "交错前发布 V3",
+      "ok": true,
+      "detail": "v0003"
+    },
+    {
+      "name": "创建交错场景组 G_A 201",
+      "ok": true,
+      "detail": "{\"group\":{\"bytes\":{\"copied_total\":0,\"snapshot_total\":0},\"created_at\":\"2026-12-06T03:53:38+00:00\",\"error\":null,\"error_code\":null,\"events\":[{\"level\":\"info\",\"msg\":\"发起双卷快照；快照发起时最后完成发布为 v0003，记为固定目标\",\"t\":\""
+    },
+    {
+      "name": "停写期间发布被拒绝(409 write_stopped)",
+      "ok": true,
+      "detail": "status=409 body={\"error\":\"停写窗口内禁止发布；到达停写上限后会自动恢复写入\",\"error_code\":\"write_stopped\",\"ok\":false}\n"
+    },
+    {
+      "name": "G_A 在固定阶段后 pin 为发起时最新 V3",
+      "ok": true,
+      "detail": "pinned=v0003 want=v0003"
+    },
+    {
+      "name": "写入恢复后、快照拷贝期间交错发布 V4 成功",
+      "ok": true,
+      "detail": "{\"ok\":true,\"publish\":{\"index_bytes\":15887,\"index_sha256\":\"63b36e820a3a6cb3554ade7906f0c592677b0f16440e925324fb74b1904b62d8\",\"published_at\":\"2026-12-06T03:53:39+"
+    },
+    {
+      "name": "交错发布版本为 V4",
+      "ok": true,
+      "detail": "v0004"
+    },
+    {
+      "name": "G_A 最终 completed",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "停写时长被记录且约等于固定模拟耗时(1.2s)",
+      "ok": true,
+      "detail": "duration_ms=1203.2"
+    },
+    {
+      "name": "停写未触发到点强制",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "停写期间拦截计数 >=1",
+      "ok": true,
+      "detail": "rejected=1"
+    },
+    {
+      "name": "G_A 试读 200",
+      "ok": true,
+      "detail": "{\"ok\":true,\"trial_read\":{\"bytes\":{\"copied_total\":168348,\"snapshot_total\":168348},\"created_at\":\"2026-12-06T03:53:38+00:00\",\"group_id\":\"G0002\",\"index\":{\"map_name\":\"GSB 演练地图\",\"max_zoom\":3,\"published_at\":"
+    },
+    {
+      "name": "G_A 索引/瓦片均对应 V3（发起时最后完成发布）",
+      "ok": true,
+      "detail": "pinned=v0003 ver_ok=True"
+    },
+    {
+      "name": "G_A 组副本瓦片哈希匹配 V3",
+      "ok": true,
+      "detail": "887cc04d4ed1"
+    },
+    {
+      "name": "在线索引已前进到 V4",
+      "ok": true,
+      "detail": "v0004"
+    },
+    {
+      "name": "在线瓦片对应 V4 且与 G_A 的 V3 内容不同",
+      "ok": true,
+      "detail": "group=887cc04d4e live=958dbe9a20"
+    },
+    {
+      "name": "到期场景组 G_B 已创建",
+      "ok": true,
+      "detail": "{\"group\":{\"bytes\":{\"copied_total\":0,\"snapshot_total\":0},\"created_at\":\"2026-12-06T03:53:43+00:00\",\"error\":null,\"error_code\":null,\"events\":[{\"level\":\"info\",\"msg\":\"发起双卷快照；快照发起时最后完成发布为 v0005，记为固定目标\",\"t\":\""
+    },
+    {
+      "name": "截止定时器到点强制恢复写入",
+      "ok": true,
+      "detail": "stop={'active': False, 'deadline_at': '2026-12-06T03:53:44+00:00', 'duration_ms': 1000.3, 'duration_ms_live': None, 'expired': True, 'forced': True, 'group_id': 'G0003', 'limit_s': 1.0, 'pinned': False, 'rejected_writes': 0, 'started_at': '2026-12-06T03:53:43+00:00'}"
+    },
+    {
+      "name": "客户端观测到约 1s 到期（容差 0.7~2.2s）",
+      "ok": true,
+      "detail": "elapsed=1.02s"
+    },
+    {
+      "name": "到点恢复后发布成功（写入恢复）",
+      "ok": true,
+      "detail": "{\"ok\":true,\"publish\":{\"index_bytes\":15887,\"index_sha256\":\"aa70939a5fab2063306a6b9dc91e54e08162a0fa2993dc27da421e9ad1b3c07d\",\"published_at\":\"2026-12-06T03:53:44+"
+    },
+    {
+      "name": "G_B 失败",
+      "ok": true,
+      "detail": "failed"
+    },
+    {
+      "name": "失败原因为 version_not_pinned_by_deadline",
+      "ok": true,
+      "detail": "code=version_not_pinned_by_deadline"
+    },
+    {
+      "name": "G_B 不可试读",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "G_B 试读返回 409 group_not_readable",
+      "ok": true,
+      "detail": "status=409"
+    },
+    {
+      "name": "G_B 停写时长按上限记录（约 1000ms）",
+      "ok": true,
+      "detail": "ms=1000.3"
+    },
+    {
+      "name": "到期失败后旧组 G_OLD 仍可试读且仍为 V2",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "到期失败后交错组 G_A 仍可试读且仍为 V3",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "单卷失败场景组 G_C 已创建",
+      "ok": true,
+      "detail": "{\"group\":{\"bytes\":{\"copied_total\":0,\"snapshot_total\":0},\"created_at\":\"2026-12-06T03:53:45+00:00\",\"error\":null,\"error_code\":null,\"events\":[{\"level\":\"info\",\"msg\":\"发起双卷快照；快照发起时最后完成发布为 v0006，记为固定目标\",\"t\":\""
+    },
+    {
+      "name": "G_C 失败",
+      "ok": true,
+      "detail": "index 快照失败（索引卷），该组不可试读"
+    },
+    {
+      "name": "失败原因为 volume_snapshot_failed",
+      "ok": true,
+      "detail": "volume_snapshot_failed"
+    },
+    {
+      "name": "索引卷结果为注入失败",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "瓦片卷结果成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "G_C 试读返回 409",
+      "ok": true,
+      "detail": "status=409"
+    },
+    {
+      "name": "单卷失败后旧组 G_OLD 依旧可试读",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "中间副本峰值字节 > 0（真实目录拷贝计量）",
+      "ok": true,
+      "detail": "peak=156,094"
+    },
+    {
+      "name": "G_C 成功卷拷贝字节已计入组记录",
+      "ok": true,
+      "detail": "copied=156094"
+    },
+    {
+      "name": "当前中间副本已释放（提升/清理后为 0）",
+      "ok": true,
+      "detail": "current=0"
+    },
+    {
+      "name": "全局事件流包含停写/失败/完成记录",
+      "ok": true,
+      "detail": "events=39"
+    },
+    {
+      "name": "组瓦片路径穿越被拒(4xx)",
+      "ok": true,
+      "detail": "status=404"
+    },
+    {
+      "name": "合法组瓦片路由 200 且为 PNG",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "不存在的组返回 404",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "四个快照组均在列表中",
+      "ok": true,
+      "detail": "ids=['G0004', 'G0003', 'G0002', 'G0001']"
+    }
+  ]
+}

@@ -1,0 +1,111 @@
+# 真实 Kubernetes 拓扑参考：地图服务的瓦片与索引分别使用两个独立 PVC。
+# 本地演练用 docker-compose.yml 中的两个命名卷模拟这两个 PVC；
+# 本清单仅用于说明生产形态，不属于 Compose 启动的必需文件。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: map-tiles-pvc
+  namespace: map-drill
+  labels:
+    app: map-service
+    volume-role: tiles
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+  # storageClassName: ceph-rbd   # 按集群实际 StorageClass 填写
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: map-index-pvc
+  namespace: map-drill
+  labels:
+    app: map-service
+    volume-role: index
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 512Mi
+---
+# 演练状态 / 快照组副本 / 中间副本（真实环境可换成 CSI VolumeSnapshot 体系）
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: map-drill-state
+  namespace: map-drill
+  labels:
+    app: map-drill
+    volume-role: drill-state
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: map-snapshot-drill
+  namespace: map-drill
+  labels:
+    app: map-snapshot-drill
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: map-snapshot-drill
+  template:
+    metadata:
+      labels:
+        app: map-snapshot-drill
+    spec:
+      containers:
+        - name: drill
+          image: gsb-map-snapshot-drill:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - name: MAP_DATA_ROOT
+              value: /data
+            - name: TILES_ROOT
+              value: /data/pvc-tiles
+            - name: INDEX_ROOT
+              value: /data/pvc-index
+            - name: STATE_DIR
+              value: /data/state
+          volumeMounts:
+            - name: tiles-pvc
+              mountPath: /data/pvc-tiles
+            - name: index-pvc
+              mountPath: /data/pvc-index
+            - name: state-pvc
+              mountPath: /data/state
+          readinessProbe:
+            httpGet: { path: /api/health, port: 8000 }
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: tiles-pvc
+          persistentVolumeClaim: { claimName: map-tiles-pvc }
+        - name: index-pvc
+          persistentVolumeClaim: { claimName: map-index-pvc }
+        - name: state-pvc
+          persistentVolumeClaim: { claimName: map-drill-state }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: map-snapshot-drill
+  namespace: map-drill
+spec:
+  type: ClusterIP
+  selector:
+    app: map-snapshot-drill
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

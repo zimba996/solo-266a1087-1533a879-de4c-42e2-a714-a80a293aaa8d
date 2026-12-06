@@ -1,0 +1,39 @@
+# 地图服务双 PVC 快照演练 —— Docker Compose
+# 两个命名卷分别模拟 Kubernetes 上的两个 PVC：
+#   map-tiles-pvc  -> 瓦片卷（/data/pvc-tiles）
+#   map-index-pvc  -> 索引卷（/data/pvc-index）
+# 第三个卷保存演练状态、快照组副本与中间副本（/data/state）。
+services:
+  map-snapshot-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-map-snapshot-drill:latest
+    container_name: map-snapshot-drill
+    ports:
+      - "8000:8000"
+    environment:
+      MAP_DATA_ROOT: /data
+      TILES_ROOT: /data/pvc-tiles
+      INDEX_ROOT: /data/pvc-index
+      STATE_DIR: /data/state
+      MAP_STOP_LIMIT_DEFAULT: "8"
+    volumes:
+      - tiles-pvc:/data/pvc-tiles
+      - index-pvc:/data/pvc-index
+      - drill-state:/data/state
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s
+
+volumes:
+  tiles-pvc:
+    name: map-tiles-pvc
+  index-pvc:
+    name: map-index-pvc
+  drill-state:
+    name: map-drill-state

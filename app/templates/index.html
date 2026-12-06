@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>地图服务双 PVC 快照演练台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">🗺️</span>
+    <div>
+      <h1>地图服务 · 双 PVC 快照演练台</h1>
+      <p class="subtitle">瓦片卷与索引卷分离挂载 · 发布版本固定 · 停写上限 / 注入失败 · 快照组试读</p>
+    </div>
+  </div>
+  <div class="top-status">
+    <span id="health-badge" class="badge badge-muted">连接中…</span>
+    <span id="stop-badge" class="badge badge-idle">写入正常</span>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- 两个 PVC 卷 -->
+  <section class="grid grid-2">
+    <article class="card volume-card" id="volume-tiles">
+      <div class="card-head">
+        <h2>🧱 瓦片卷 <code>map-tiles-pvc</code></h2>
+        <span class="tag">PVC / 目录</span>
+      </div>
+      <p class="muted path" id="tiles-path">—</p>
+      <div class="kv">
+        <div><span class="k">当前版本</span><span class="v mono" id="tiles-current">—</span></div>
+        <div><span class="k">瓦片数</span><span class="v" id="tiles-count">—</span></div>
+        <div><span class="k">当前瓦片字节</span><span class="v" id="tiles-bytes">—</span></div>
+      </div>
+      <div class="mosaic" id="live-mosaic-tiles" title="在线卷当前版本 z=2 瓦片（4×4）"></div>
+    </article>
+
+    <article class="card volume-card" id="volume-index">
+      <div class="card-head">
+        <h2>📑 索引卷 <code>map-index-pvc</code></h2>
+        <span class="tag">PVC / 目录</span>
+      </div>
+      <p class="muted path" id="index-path">—</p>
+      <div class="kv">
+        <div><span class="k">当前版本</span><span class="v mono" id="index-current">—</span></div>
+        <div><span class="k">清单瓦片数</span><span class="v" id="index-count">—</span></div>
+        <div><span class="k">索引字节</span><span class="v" id="index-bytes">—</span></div>
+        <div><span class="k">索引 SHA256（前 12 位）</span><span class="v mono" id="index-sha">—</span></div>
+      </div>
+      <pre class="json-preview" id="index-pointer-preview">尚未发布</pre>
+    </article>
+  </section>
+
+  <section class="grid grid-2">
+    <!-- 发布 -->
+    <article class="card">
+      <div class="card-head"><h2>🚀 发布新版地图</h2><span class="tag">写两个卷</span></div>
+      <p class="hint">每次发布在两个卷写入不可变版本目录并原子切换 current 指针；只有两卷都写完并记入台账才算“完成的发布”。</p>
+      <div class="form-row">
+        <label class="field">
+          <span>发布写入延迟 (ms，演练交错用)</span>
+          <input id="publish-slow" type="number" min="0" max="5000" step="100" value="0">
+        </label>
+        <button id="btn-publish" class="btn btn-primary">发布新版本</button>
+      </div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>版本</th><th>完成时间</th><th>瓦片</th><th>字节</th><th>索引哈希</th></tr></thead>
+          <tbody id="publish-rows"><tr><td colspan="5" class="muted">尚无发布</td></tr></tbody>
+        </table>
+      </div>
+    </article>
+
+    <!-- 快照配置 -->
+    <article class="card">
+      <div class="card-head"><h2>📸 发起双卷快照</h2><span class="tag">可注入耗时 / 成败</span></div>
+      <div class="form-grid">
+        <label class="field">
+          <span>停写上限（秒，到点强制恢复）</span>
+          <input id="stop-limit" type="number" min="0.2" max="60" step="0.5" value="8">
+        </label>
+        <label class="field">
+          <span>版本固定模拟耗时（秒，高级故障注入）</span>
+          <input id="pin-delay" type="number" min="0" max="10" step="0.1" value="0.2">
+        </label>
+      </div>
+
+      <table class="table config-table">
+        <thead><tr><th>卷</th><th>快照耗时（秒）</th><th>注入失败</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>🧱 瓦片卷</td>
+            <td><input id="tiles-duration" type="number" min="0" max="30" step="0.5" value="1.0"></td>
+            <td><label class="switch"><input id="tiles-fail" type="checkbox"><span>失败</span></label></td>
+          </tr>
+          <tr>
+            <td>📑 索引卷</td>
+            <td><input id="index-duration" type="number" min="0" max="30" step="0.5" value="1.0"></td>
+            <td><label class="switch"><input id="index-fail" type="checkbox"><span>失败</span></label></td>
+          </tr>
+        </tbody>
+      </table>
+      <button id="btn-snapshot" class="btn btn-primary btn-block">发起双卷快照</button>
+      <p class="hint" id="snapshot-rule-hint">规则：固定版本超过停写上限、或任一卷快照失败 → 该组不可试读；已完成的旧组不受影响。</p>
+    </article>
+  </section>
+
+  <!-- 快照组列表 -->
+  <article class="card">
+    <div class="card-head">
+      <h2>🗂️ 快照组</h2>
+      <div class="head-actions">
+        <span class="stat-pill" id="stat-peak">中间副本峰值：—</span>
+        <span class="stat-pill" id="stat-current">当前中间副本：—</span>
+        <button id="btn-refresh" class="btn btn-ghost">刷新</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="table group-table">
+        <thead>
+          <tr>
+            <th>组</th><th>状态</th><th>固定版本</th><th>停写时长</th>
+            <th>瓦片卷</th><th>索引卷</th><th>中间副本</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="group-rows"><tr><td colspan="8" class="muted">还没有快照组</td></tr></tbody>
+      </table>
+    </div>
+  </article>
+
+  <!-- 试读 -->
+  <section class="grid grid-2">
+    <article class="card">
+      <div class="card-head">
+        <h2>🔎 快照组试读</h2>
+        <select id="read-group-select" class="select"></select>
+        <button id="btn-trial-read" class="btn btn-secondary">试读选中组</button>
+      </div>
+      <div id="trial-result" class="trial-empty">选择一个 <b>已完成</b> 的快照组后点击试读；试读请求只访问该组自己的快照副本。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head"><h2>📜 演练事件流</h2></div>
+      <div id="event-log" class="event-log"></div>
+    </article>
+  </section>
+
+  <footer class="footer">
+    <span>GSB 地图双 PVC 快照演练 · Flask + Docker Compose · 数据均为本地模拟卷，不触碰真实 Kubernetes</span>
+  </footer>
+</main>
+
+<div id="toast-wrap" class="toast-wrap"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
